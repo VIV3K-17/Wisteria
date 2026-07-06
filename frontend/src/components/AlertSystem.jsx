@@ -18,6 +18,8 @@ import { useToast } from '@/hooks/use-toast';
 import axios from 'axios';
 import { isCheckpointOverdue, shouldEscalateToLevelThree } from '@/lib/TrackingEngine';
 
+const EMERGENCY_NUMBERS = ['100', '112', '108'];
+
 const API_URL = (() => {
   const prod = (import.meta.env.VITE_API_URL || "https://wisteria-6bcx.onrender.com/api").trim();
   const local = (import.meta.env.VITE_LOCAL_API_URL || "http://127.0.0.1:5000/api").trim();
@@ -48,6 +50,7 @@ const AlertSystem = ({ userPosition }) => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [level2CheckpointIndex, setLevel2CheckpointIndex] = useState(null);
   const [level2ActiveTimeMs, setLevel2ActiveTimeMs] = useState(null);
+  const [showCallHelpOptions, setShowCallHelpOptions] = useState(false);
 
   const timerRef = useRef();
   const escalationRef = useRef();
@@ -63,6 +66,7 @@ const AlertSystem = ({ userPosition }) => {
     setLevel2CheckpointIndex(null);
     setLevel2ActiveTimeMs(null);
     setShowSOS(false);
+    setShowCallHelpOptions(false);
     setMissedCheckpoints(0);
     level2SentRef.current = false;
     level3SentRef.current = false;
@@ -222,6 +226,36 @@ const AlertSystem = ({ userPosition }) => {
     }
   };
 
+  const dialEmergencyNumber = (number) => {
+    const normalizedNumber = String(number || '').replace(/[^\d+]/g, '');
+    if (!normalizedNumber) return;
+
+    setShowCallHelpOptions(false);
+
+    if (typeof window !== 'undefined') {
+      window.location.href = `tel:${normalizedNumber}`;
+    }
+  };
+
+  const handleCallHelp = () => {
+    setShowCallHelpOptions(prev => !prev);
+  };
+
+  const handleTriggerSOS = async () => {
+    if (!currentMissedCheckpoint) return;
+
+    setShowCallHelpOptions(false);
+    setMissedCheckpointAlert(false);
+    setEscalationLevel(3);
+    setMissedCheckpoints(3);
+    setShowSOS(true);
+
+    if (!level3SentRef.current) {
+      level3SentRef.current = true;
+      await triggerLevel3Alert(currentMissedCheckpoint);
+    }
+  };
+
   const handleConfirmSafety = async () => {
     playAlert(); // Success beep
     confirmSafety(); // Extends deadline of current checkpoint in context by 5 mins
@@ -240,7 +274,7 @@ const AlertSystem = ({ userPosition }) => {
       {/* Level 1: Warning Modal */}
       <AnimatePresence>
         {escalationLevel === 1 && missedCheckpointAlert && currentMissedCheckpoint && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
+          <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
             <motion.div
               initial={{ scale: 0.8, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
@@ -288,23 +322,55 @@ const AlertSystem = ({ userPosition }) => {
               </div>
 
               {/* Actions */}
-              <div className="bg-gray-50 px-6 py-4 flex gap-3">
+              <div className="bg-gray-50 px-6 py-4 space-y-3">
+                <div className="flex gap-3">
+                  <Button
+                    onClick={handleTriggerSOS}
+                    className="flex-1 bg-red-600 hover:bg-red-700 text-white"
+                    disabled={isProcessing}
+                  >
+                    <AlertCircle className="w-4 h-4 mr-2" />
+                    Trigger SOS
+                  </Button>
+                  <Button
+                    onClick={handleConfirmSafety}
+                    className="flex-1 bg-green-600 hover:bg-green-700 text-white"
+                    disabled={isProcessing}
+                  >
+                    <CheckCircle className="w-4 h-4 mr-2" />
+                    I'm Safe
+                  </Button>
+                </div>
                 <Button
-                  onClick={handleConfirmSafety}
-                  className="flex-1 bg-green-600 hover:bg-green-700 text-white"
-                  disabled={isProcessing}
-                >
-                  <CheckCircle className="w-4 h-4 mr-2" />
-                  I'm Safe
-                </Button>
-                <Button
+                  onClick={handleCallHelp}
                   variant="outline"
-                  className="flex-1"
+                  className="w-full"
                   disabled={isProcessing}
                 >
                   <Phone className="w-4 h-4 mr-2" />
                   Call Help
                 </Button>
+
+                {showCallHelpOptions && (
+                  <div className="rounded-xl border border-red-200 bg-red-50 p-3">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-red-700 mb-2">
+                      Dial emergency services
+                    </p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {EMERGENCY_NUMBERS.map((number) => (
+                        <Button
+                          key={number}
+                          type="button"
+                          variant="outline"
+                          onClick={() => dialEmergencyNumber(number)}
+                          className="border-red-200 text-red-700 hover:bg-red-100"
+                        >
+                          {number}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </motion.div>
           </div>
@@ -312,7 +378,7 @@ const AlertSystem = ({ userPosition }) => {
 
         {/* Level 2: Live Location Shared Modal */}
         {escalationLevel === 2 && currentMissedCheckpoint && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
             <motion.div
               initial={{ scale: 0.8, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
@@ -360,23 +426,47 @@ const AlertSystem = ({ userPosition }) => {
               </div>
 
               {/* Actions */}
-              <div className="bg-gray-50 px-6 py-4 flex gap-3">
-                <Button
-                  onClick={handleConfirmSafety}
-                  className="flex-1 bg-green-600 hover:bg-green-700 text-white"
-                  disabled={isProcessing}
-                >
-                  <CheckCircle className="w-4 h-4 mr-2" />
-                  I'm Safe
-                </Button>
-                <Button
-                  variant="outline"
-                  className="flex-1"
-                  disabled={isProcessing}
-                >
-                  <Phone className="w-4 h-4 mr-2" />
-                  Call Help
-                </Button>
+              <div className="bg-gray-50 px-6 py-4 space-y-3">
+                <div className="flex gap-3">
+                  <Button
+                    onClick={handleConfirmSafety}
+                    className="flex-1 bg-green-600 hover:bg-green-700 text-white"
+                    disabled={isProcessing}
+                  >
+                    <CheckCircle className="w-4 h-4 mr-2" />
+                    I'm Safe
+                  </Button>
+                  <Button
+                    onClick={handleCallHelp}
+                    variant="outline"
+                    className="flex-1"
+                    disabled={isProcessing}
+                  >
+                    <Phone className="w-4 h-4 mr-2" />
+                    Call Help
+                  </Button>
+                </div>
+
+                {showCallHelpOptions && (
+                  <div className="rounded-xl border border-orange-200 bg-orange-50 p-3">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-orange-700 mb-2">
+                      Dial emergency services
+                    </p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {EMERGENCY_NUMBERS.map((number) => (
+                        <Button
+                          key={number}
+                          type="button"
+                          variant="outline"
+                          onClick={() => dialEmergencyNumber(number)}
+                          className="border-orange-200 text-orange-700 hover:bg-orange-100"
+                        >
+                          {number}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </motion.div>
           </div>
@@ -384,7 +474,7 @@ const AlertSystem = ({ userPosition }) => {
 
         {/* Level 3: SOS Modal */}
         {escalationLevel === 3 && showSOS && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
             <motion.div
               initial={{ scale: 0.5, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}

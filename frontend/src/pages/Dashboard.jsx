@@ -25,7 +25,6 @@ import MapView from '@/components/MapView';
 import RoutePreviewCard from '@/components/RoutePreviewCard';
 import AlertSystem from '@/components/AlertSystem';
 import JourneyPanel from '@/components/JourneyPanel';
-import SafetyAlert from '@/components/SafetyAlert';
 import EmergencyContacts from '@/components/EmergencyContacts';
 import DashboardNav from '@/components/DashboardNav';
 import JourneyHistoryPanel from '@/components/JourneyHistoryPanel';
@@ -517,7 +516,6 @@ const Dashboard = () => {
         </main>
 
         <AlertSystem userPosition={userPos} />
-        <SafetyAlert />
         <EmergencyContacts open={showContacts} onClose={() => setShowContacts(false)} />
       </div>
 
