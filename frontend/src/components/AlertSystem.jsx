@@ -47,25 +47,54 @@ const AlertSystem = ({ userPosition }) => {
   const [showSOS, setShowSOS] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [level2CheckpointIndex, setLevel2CheckpointIndex] = useState(null);
+  const [level2ActiveTimeMs, setLevel2ActiveTimeMs] = useState(null);
 
   const timerRef = useRef();
   const escalationRef = useRef();
   const level2SentRef = useRef(false);
   const level3SentRef = useRef(false);
 
+  // Helper to completely reset the safety system
+  const resetAlertSystem = useCallback(() => {
+    setEscalationLevel(0);
+    setCountdownSeconds(60);
+    setMissedCheckpointAlert(false);
+    setCurrentMissedCheckpoint(null);
+    setLevel2CheckpointIndex(null);
+    setLevel2ActiveTimeMs(null);
+    setShowSOS(false);
+    setMissedCheckpoints(0);
+    level2SentRef.current = false;
+    level3SentRef.current = false;
+  }, [setMissedCheckpoints]);
+
+  // Reset alert if journey ends or current checkpoint is reached/passed
+  useEffect(() => {
+    if (!journey?.active) {
+      resetAlertSystem();
+      return;
+    }
+
+    const currentCP = journey.checkpoints[journey.currentCheckpointIndex];
+    // If the current checkpoint is reached or we have advanced past the missed checkpoint, reset the alert
+    if (!currentCP || currentCP.reached) {
+      resetAlertSystem();
+    } else if (currentMissedCheckpoint && currentCP.id !== currentMissedCheckpoint.id) {
+      resetAlertSystem();
+    }
+  }, [journey?.currentCheckpointIndex, journey?.active, journey?.checkpoints, currentMissedCheckpoint, resetAlertSystem]);
+
   // Monitor checkpoints and trigger escalation
   useEffect(() => {
-    if (!journey?.active || !user || escalationLevel === 3) return;
+    if (!journey?.active || !user || escalationLevel !== 0) return;
 
     timerRef.current = setInterval(async () => {
       const now = Date.now();
       const currentCP = journey.checkpoints[journey.currentCheckpointIndex];
 
       if (currentCP && currentCP.deadline) {
-        const timeDiff = now - currentCP.deadline;
-
         // Level 1: checkpoint just missed
-        if (isCheckpointOverdue(currentCP, now) && escalationLevel === 0) {
+        if (isCheckpointOverdue(currentCP, now)) {
           setEscalationLevel(1);
           setMissedCheckpoints(1);
           setMissedCheckpointAlert(true);
@@ -77,44 +106,39 @@ const AlertSystem = ({ userPosition }) => {
 
           console.log('🚨 Level 1 Alert: Checkpoint missed!');
         }
-
-        // Level 3: user missed a subsequent checkpoint while still Level 2.
-        if (shouldEscalateToLevelThree({
-          escalationLevel,
-          currentCheckpointIndex: journey.currentCheckpointIndex,
-          level2CheckpointIndex,
-          checkpoint: currentCP,
-          now
-        }) && !level3SentRef.current) {
-            level3SentRef.current = true;
-            setEscalationLevel(3);
-            setMissedCheckpoints(3);
-            setShowSOS(true);
-            
-            // Trigger Level 3 SOS
-            triggerLevel3Alert(currentCP);
-            console.log('🚨 Level 3 SOS: User completely unresponsive');
-        }
       }
     }, 2000);
 
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [journey, user, escalationLevel, level2CheckpointIndex, setMissedCheckpoints]);
+  }, [journey, user, escalationLevel, setMissedCheckpoints]);
 
-  // Countdown timer for Level 1 alert
+  // Countdown timer for Level 1 and Level 2 alerts
   useEffect(() => {
-    if (escalationLevel !== 1 || countdownSeconds <= 0) {
-      if (countdownSeconds <= 0 && escalationLevel === 1) {
-        // Time's up, move to Level 2
+    if (escalationLevel === 0 || escalationLevel === 3) return;
+
+    if (countdownSeconds <= 0) {
+      if (escalationLevel === 1) {
+        // Time's up for Level 1, move to Level 2
         setEscalationLevel(2);
         setMissedCheckpoints(2);
         setLevel2CheckpointIndex(journey?.currentCheckpointIndex ?? null);
-        setMissedCheckpointAlert(false);
+        setLevel2ActiveTimeMs(Date.now());
+        setCountdownSeconds(120); // 120s countdown for Level 2
+        setMissedCheckpointAlert(false); // Hide level 1 modal
         if (currentMissedCheckpoint && !level2SentRef.current) {
           level2SentRef.current = true;
           triggerLevel2Alert(currentMissedCheckpoint);
+        }
+      } else if (escalationLevel === 2) {
+        // Time's up for Level 2, move to Level 3 (SOS)
+        setEscalationLevel(3);
+        setMissedCheckpoints(3);
+        setShowSOS(true);
+        if (currentMissedCheckpoint && !level3SentRef.current) {
+          level3SentRef.current = true;
+          triggerLevel3Alert(currentMissedCheckpoint);
         }
       }
       return;
@@ -200,15 +224,8 @@ const AlertSystem = ({ userPosition }) => {
 
   const handleConfirmSafety = async () => {
     playAlert(); // Success beep
-    confirmSafety();
-    setMissedCheckpointAlert(false);
-    setEscalationLevel(0);
-    setMissedCheckpoints(0);
-    setCountdownSeconds(60);
-    setCurrentMissedCheckpoint(null);
-    setLevel2CheckpointIndex(null);
-    level2SentRef.current = false;
-    level3SentRef.current = false;
+    confirmSafety(); // Extends deadline of current checkpoint in context by 5 mins
+    resetAlertSystem();
 
     toast({
       title: '✓ Safety Confirmed',
@@ -246,7 +263,7 @@ const AlertSystem = ({ userPosition }) => {
                   <div>
                     <p className="font-semibold text-red-900">Respond within {countdownSeconds}s</p>
                     <p className="text-sm text-red-700 mt-1">
-                      If you don't respond, your emergency contacts will be notified
+                      If you don't respond, your emergency contacts will be notified with live tracking
                     </p>
                   </div>
                 </div>
@@ -265,6 +282,78 @@ const AlertSystem = ({ userPosition }) => {
                     className="h-full bg-gradient-to-r from-red-500 to-red-600"
                     initial={{ width: '100%' }}
                     animate={{ width: `${(countdownSeconds / 60) * 100}%` }}
+                    transition={{ duration: 1, ease: 'linear' }}
+                  />
+                </div>
+              </div>
+
+              {/* Actions */}
+              <div className="bg-gray-50 px-6 py-4 flex gap-3">
+                <Button
+                  onClick={handleConfirmSafety}
+                  className="flex-1 bg-green-600 hover:bg-green-700 text-white"
+                  disabled={isProcessing}
+                >
+                  <CheckCircle className="w-4 h-4 mr-2" />
+                  I'm Safe
+                </Button>
+                <Button
+                  variant="outline"
+                  className="flex-1"
+                  disabled={isProcessing}
+                >
+                  <Phone className="w-4 h-4 mr-2" />
+                  Call Help
+                </Button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
+        {/* Level 2: Live Location Shared Modal */}
+        {escalationLevel === 2 && currentMissedCheckpoint && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+            <motion.div
+              initial={{ scale: 0.8, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.8, opacity: 0 }}
+              className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border-2 border-orange-500"
+            >
+              {/* Warning Header */}
+              <div className="bg-gradient-to-r from-orange-500 to-orange-600 p-6 text-white">
+                <div className="flex items-center gap-3 mb-2">
+                  <AlertTriangle className="w-6 h-6 animate-pulse" />
+                  <h2 className="text-xl font-bold">Contacts Notified (Level 2)</h2>
+                </div>
+                <p className="text-orange-100">Live tracking has been shared for: {currentMissedCheckpoint.name}</p>
+              </div>
+
+              {/* Content */}
+              <div className="p-6 space-y-4">
+                <div className="bg-orange-50 rounded-lg p-4 flex items-start gap-3 border border-orange-200">
+                  <Clock className="w-5 h-5 text-orange-600 flex-shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold text-orange-950">Critical SOS in {countdownSeconds}s</p>
+                    <p className="text-sm text-orange-850 mt-1">
+                      Your emergency contacts have been sent a live tracking link. We will escalate to a critical SOS if you don't respond.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Info */}
+                <div className="space-y-2 text-sm text-gray-700">
+                  <div className="flex items-center gap-2">
+                    <MapPin className="w-4 h-4 text-orange-500" />
+                    <span>Last location sync: Active</span>
+                  </div>
+                </div>
+
+                {/* Countdown Progress Bar */}
+                <div className="w-full bg-gray-200 rounded-full h-2 overflow-hidden">
+                  <motion.div
+                    className="h-full bg-gradient-to-r from-orange-500 to-orange-600"
+                    initial={{ width: '100%' }}
+                    animate={{ width: `${(countdownSeconds / 120) * 100}%` }}
                     transition={{ duration: 1, ease: 'linear' }}
                   />
                 </div>

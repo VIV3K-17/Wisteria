@@ -57,6 +57,12 @@ function getDistance(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
+const SPEED_KMH = {
+  walk: 5,
+  bicycle: 35,
+  car: 30
+};
+
 // Generate checkpoints using Turf.js along a route or linear path
 function generateCheckpoints(source, destination, routeGeometry = null, routeDurationSeconds = null, transportMode = 'car') {
   const count = 3;
@@ -117,26 +123,26 @@ function generateCheckpoints(source, destination, routeGeometry = null, routeDur
     }
   }
 
-  // Prefer route duration when available, else estimate from distance at mode-appropriate speeds.
-  // Mode speeds: walk ~5 km/h (1.39 m/s), bicycle ~20 km/h (5.56 m/s), car ~50 km/h (13.89 m/s)
-  const speedsMs = {
-    walk: 1.39,
-    bicycle: 5.56,
-    car: 13.89
-  };
-  const speed = speedsMs[transportMode] || speedsMs.car;
-  
-  const durationFromRoute = Number(routeDurationSeconds);
-  const hasRouteDuration = Number.isFinite(durationFromRoute) && durationFromRoute > 0;
-  const estimatedDuration = routeDistanceMeters > 0 ? routeDistanceMeters / speed : 1800;
-  const baseDuration = hasRouteDuration ? durationFromRoute : estimatedDuration;
+const distanceKm = routeDistanceMeters / 1000;
+const speedKmh = SPEED_KMH[transportMode] ?? SPEED_KMH.car;
 
-  // Add a safety buffer so deadlines are realistic for traffic/pauses.
-  const bufferedTotal = Math.max(baseDuration * 1.3, 20 * 60);
-  const checkpointDeadlines = Array.from({ length: count }, (_, idx) => {
-    const ratio = (idx + 1) / (count + 1);
-    return Math.round(bufferedTotal * ratio);
-  });
+// Prefer routing API duration if available.
+let totalMinutes;
+
+if (routeDurationSeconds && Number(routeDurationSeconds) > 0) {
+  totalMinutes = Number(routeDurationSeconds) / 60;
+} else {
+  totalMinutes = (distanceKm / speedKmh) * 60;
+}
+
+// Never allow 0 or negative
+totalMinutes = Math.max(totalMinutes, 1);
+
+const segmentMinutes = totalMinutes / count;
+
+const checkpointDeadlines = Array.from({ length: count }, (_, idx) =>
+  Math.ceil((idx + 1) * segmentMinutes * 60)
+);
 
   // Create checkpoint objects
   points.forEach((point, idx) => {

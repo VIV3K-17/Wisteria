@@ -5,13 +5,11 @@ export const isCheckpointOverdue = (checkpoint, now = Date.now()) => {
 
 export const shouldEscalateToLevelThree = ({
   escalationLevel,
-  currentCheckpointIndex,
-  level2CheckpointIndex,
-  checkpoint,
+  level2ActiveTimeMs,
+  timeoutDurationMs = 120000,
   now = Date.now()
 }) => {
   if (escalationLevel !== 2) return false;
-  if (level2CheckpointIndex === null || level2CheckpointIndex === undefined) return false;
-  if (currentCheckpointIndex <= level2CheckpointIndex) return false;
-  return isCheckpointOverdue(checkpoint, now);
+  if (!level2ActiveTimeMs) return false;
+  return (now - level2ActiveTimeMs) >= timeoutDurationMs;
 };

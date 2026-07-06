@@ -26,7 +26,6 @@ const BlackspotsOverlay = ({ blackspots = [] }) => {
 
     const accidentIcon = (severity) => {
       const severityColor = getSeverityColor(severity);
-
       return L.divIcon({
         className: '',
         html: `
@@ -40,10 +39,9 @@ const BlackspotsOverlay = ({ blackspots = [] }) => {
             display: flex;
             align-items: center;
             justify-content: center;
-            color: white;
-            font-size: 18px;
-            line-height: 1;
-          ">🚨</div>
+          ">
+            <img src="/assets/alert.png" style="width: 18px; height: 18px; object-fit: contain; display: block;" />
+          </div>
         `,
         iconSize: [34, 34],
         iconAnchor: [17, 17],
@@ -65,7 +63,6 @@ const BlackspotsOverlay = ({ blackspots = [] }) => {
       const severity = properties.severity || 'medium';
       const title = properties.title || 'Accident Spot';
       const description = properties.description || '';
-      const radius = properties.radius || 100;
       const severityColor = getSeverityColor(severity);
 
       const marker = L.marker([lat, lng], {
@@ -80,17 +77,7 @@ const BlackspotsOverlay = ({ blackspots = [] }) => {
         </div>
       `);
 
-      const circle = L.circle([lat, lng], {
-        color: severityColor,
-        weight: 2,
-        opacity: 0.6,
-        fillColor: severityColor,
-        fillOpacity: 0.1,
-        radius
-      });
-
       marker.addTo(layerGroup);
-      circle.addTo(layerGroup);
     });
 
     return () => {

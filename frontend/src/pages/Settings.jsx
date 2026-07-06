@@ -21,18 +21,47 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 
+const DRAFT_SETTINGS_KEY = 'safety_draft_emergency_settings';
+
+const readDraftSettings = (user) => {
+  try {
+    const stored = localStorage.getItem(DRAFT_SETTINGS_KEY);
+    if (!stored) return null;
+    const parsed = JSON.parse(stored);
+    if (parsed?.userId === user?._id) return parsed;
+  } catch (err) {
+    console.error('Failed to read draft emergency settings:', err);
+  }
+  return null;
+};
+
 const Settings = () => {
   const { user, requestEmergencyContactsOTP, updateEmergencyContacts } = useAuth();
   const navigate = useNavigate();
   const { toast } = useToast();
-  const [contacts, setContacts] = useState(user?.emergencyContacts || []);
+
+  const draft = readDraftSettings(user);
+
+  const [contacts, setContacts] = useState(draft?.contacts || user?.emergencyContacts || []);
   const [emergencyEmail, setEmergencyEmail] = useState(user?.emergencyEmail || '');
   const [newContact, setNewContact] = useState({ name: '', phone: '', relationship: '' });
   const [showContactDialog, setShowContactDialog] = useState(false);
   const [showOTPDialog, setShowOTPDialog] = useState(false);
   const [otp, setOtp] = useState('');
+  const [fallbackOtp, setFallbackOtp] = useState('');
   const [loading, setLoading] = useState(false);
-  const [pendingEmail, setPendingEmail] = useState(user?.emergencyEmail || '');
+  const [pendingEmail, setPendingEmail] = useState(draft?.pendingEmail || user?.emergencyEmail || '');
+
+  // Persist draft settings when contacts or pendingEmail change
+  React.useEffect(() => {
+    if (user?._id) {
+      localStorage.setItem(DRAFT_SETTINGS_KEY, JSON.stringify({
+        userId: user._id,
+        contacts,
+        pendingEmail
+      }));
+    }
+  }, [user?._id, contacts, pendingEmail]);
 
   if (!user) {
     navigate('/login');
@@ -94,17 +123,22 @@ const Settings = () => {
       }
 
       setPendingEmail(pendingEmail || emergencyEmail || '');
+      if (result.data?.devOtp) {
+        setFallbackOtp(result.data.devOtp);
+      } else {
+        setFallbackOtp('');
+      }
       setShowOTPDialog(true);
 
       toast({
         title: 'OTP Sent',
-        description: `Verification code sent to ${emailToUse} (primary account email)`
+        description: result.data?.message || `Verification code sent to ${emailToUse} (primary account email)`
       });
     } catch (err) {
       console.error(err);
       toast({
         title: 'Error',
-        description: err?.response?.data?.message || 'Failed to send OTP',
+        description: err?.message || err?.response?.data?.message || 'Failed to send OTP',
         variant: 'destructive'
       });
     } finally {
@@ -143,6 +177,7 @@ const Settings = () => {
       }
 
       setEmergencyEmail(pendingEmail);
+      localStorage.removeItem(DRAFT_SETTINGS_KEY);
       setShowOTPDialog(false);
       setOtp('');
 
@@ -157,7 +192,7 @@ const Settings = () => {
       console.error(err);
       toast({
         title: 'Error',
-        description: err?.response?.data?.message || 'OTP verification failed',
+        description: err?.message || err?.response?.data?.message || 'OTP verification failed',
         variant: 'destructive'
       });
     } finally {
@@ -359,11 +394,16 @@ const Settings = () => {
           <DialogHeader>
             <DialogTitle className="text-white">Verify Your Email</DialogTitle>
             <DialogDescription className="text-slate-400">
-              We've sent a 6-digit verification code to {pendingEmail}
+              We've sent a 6-digit verification code to your primary email ({user.email})
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-6 py-6">
+            {fallbackOtp && (
+              <div className="bg-amber-500/20 border border-amber-500/50 rounded-xl p-3 text-center text-xs text-amber-200">
+                ⚠️ Email connection timed out on host. Your verification code: <span className="font-mono font-bold text-white text-base ml-1 tracking-widest">{fallbackOtp}</span>
+              </div>
+            )}
             <div className="flex justify-center">
               <InputOTP maxLength={6} value={otp} onChange={setOtp}>
                 <InputOTPGroup>

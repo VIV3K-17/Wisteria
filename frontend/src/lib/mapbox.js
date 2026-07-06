@@ -93,6 +93,22 @@ const getOrsProfile = (transportMode) => {
   return profileMap[transportMode] || 'driving-car';
 };
 
+const SPEED_KMH = {
+  walk: 5,
+  bicycle: 35, // motorbike
+  car: 30
+};
+
+const estimateDurationSeconds = (distanceMeters, transportMode) => {
+  const speedKmh = SPEED_KMH[transportMode] ?? SPEED_KMH.car;
+
+  const distanceKm = Number(distanceMeters || 0) / 1000;
+
+  const durationSeconds = (distanceKm / speedKmh) * 3600;
+
+  return Math.max(60, Math.ceil(durationSeconds));
+};
+
 const tryGetOsrmRoute = async (source, destination, transportMode = 'car') => {
   const profile = getOsrmProfile(transportMode);
   const coordinates = `${source.lng},${source.lat};${destination.lng},${destination.lat}`;
@@ -111,12 +127,12 @@ const tryGetOsrmRoute = async (source, destination, transportMode = 'car') => {
       primaryRoute: {
         geometry: routes[0].geometry,
         distance: Number(routes[0].distance || 0),
-        duration: Number(routes[0].duration || 0)
+        duration: estimateDurationSeconds(routes[0].distance, transportMode)
       },
       alternativeRoutes: routes.slice(1).map((route) => ({
         geometry: route.geometry,
         distance: Number(route.distance || 0),
-        duration: Number(route.duration || 0)
+        duration: estimateDurationSeconds(route.distance, transportMode)
       })),
       isReal: true,
       provider: 'osrm'
@@ -161,7 +177,7 @@ export const getRoute = async (source, destination, transportMode = 'car') => {
         `OpenRouteService request failed with status ${response.status}${serviceMessage ? `: ${serviceMessage}` : ''}`
       );
 
-      const osrmRoute = await tryGetOsrmRoute(source, destination);
+      const osrmRoute = await tryGetOsrmRoute(source, destination, transportMode);
       if (osrmRoute) return osrmRoute;
 
       return buildRouteFailure(
@@ -178,6 +194,11 @@ export const getRoute = async (source, destination, transportMode = 'car') => {
       if (osrmRoute) return osrmRoute;
       return buildRouteFailure('No drivable route found between these points.', 'NO_ROUTE_FOUND');
     }
+
+    routes.primaryRoute.duration = estimateDurationSeconds(routes.primaryRoute.distance, transportMode);
+    routes.alternativeRoutes.forEach(r => {
+      r.duration = estimateDurationSeconds(r.distance, transportMode);
+    });
 
     return {
       success: true,
