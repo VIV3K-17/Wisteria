@@ -4,7 +4,6 @@ import dotenv from 'dotenv';
 import fs from 'fs/promises';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
-import nodemailer from 'nodemailer';
 import crypto from 'crypto';
 import twilio from 'twilio';
 import path from 'path';
@@ -27,32 +26,16 @@ const PORT = process.env.PORT || 5000;
 
 const {
   SMTP_USER,
-  SMTP_PASS,
   SMTP_FROM_NAME = 'SafePass Navigator',
-  SMTP_HOST = 'smtp.gmail.com',
-  SMTP_PORT = '587',
+  BREVO_API_KEY,
   FRONTEND_URL = 'http://localhost:5173',
   TWILIO_ACCOUNT_SID,
   TWILIO_AUTH_TOKEN,
   TWILIO_PHONE_NUMBER
 } = process.env;
 
-const twilioClient = (TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN) 
-  ? twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN) 
-  : null;
-
-const emailOtpConfigured = Boolean(SMTP_USER && SMTP_PASS);
-
-const transporter = emailOtpConfigured
-  ? nodemailer.createTransport({
-      host: SMTP_HOST,
-      port: Number(SMTP_PORT),
-      secure: Number(SMTP_PORT) === 465,
-      auth: {
-        user: SMTP_USER,
-        pass: SMTP_PASS
-      }
-    })
+const twilioClient = (TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN)
+  ? twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
   : null;
 
 const normalizeOrigin = (value = '') => value.trim().replace(/\/+$/, '').toLowerCase();
@@ -190,13 +173,34 @@ const cleanupInvalidEmergencyContacts = async () => {
   }
 };
 
-const sendEmailOtp = async (userEmail, otp) => {
-  if (!transporter || !SMTP_USER) {
-    throw new Error('SMTP is not configured. Set SMTP_USER and SMTP_PASS in backend .env.');
+// Brevo HTTPS API email sender (works on Render free plan — no SMTP ports needed)
+const sendEmail = async ({ to, subject, html }) => {
+  if (!BREVO_API_KEY || !SMTP_USER) {
+    throw new Error('Email is not configured. Set BREVO_API_KEY and SMTP_USER in backend .env.');
   }
 
-  console.log(`Attempting to send email via ${SMTP_HOST}:${SMTP_PORT} as ${SMTP_USER}`);
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'api-key': BREVO_API_KEY
+    },
+    body: JSON.stringify({
+      sender: { name: SMTP_FROM_NAME, email: SMTP_USER },
+      to: [{ email: to }],
+      subject,
+      htmlContent: html
+    })
+  });
 
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Brevo API error ${res.status}: ${errText}`);
+  }
+  return 'brevo';
+};
+
+const sendEmailOtp = async (userEmail, otp) => {
   const messageHtml = `
       <div style="font-family: Arial, sans-serif; padding: 20px; text-align: center; background-color: #f9f9f9;">
         <h2 style="color: #333;">Welcome to our App!</h2>
@@ -208,23 +212,15 @@ const sendEmailOtp = async (userEmail, otp) => {
       </div>
     `;
 
-  await transporter.sendMail({
-    from: `"${SMTP_FROM_NAME}" <${SMTP_USER}>`,
+  await sendEmail({
     to: userEmail,
     subject: 'Verify your Registration',
     html: messageHtml
   });
-  return 'smtp';
+  return 'brevo';
 };
 
 const sendContactOTPEmail = async (userEmail, otp) => {
-  if (!transporter || !SMTP_USER) {
-    console.log(`🔐 [FALLBACK LOG] SMTP not configured. OTP for ${userEmail}: ${otp}`);
-    return;
-  }
-
-  console.log(`Attempting to send contact OTP email to ${userEmail} via ${SMTP_HOST}:${SMTP_PORT}`);
-
   const messageHtml = `
     <div style="font-family: Arial, sans-serif; padding: 20px; text-align: center; background-color: #f9f9f9;">
       <h2 style="color: #333;">Update Emergency Contacts</h2>
@@ -236,18 +232,11 @@ const sendContactOTPEmail = async (userEmail, otp) => {
     </div>
   `;
 
-  const sendPromise = transporter.sendMail({
-    from: `"${SMTP_FROM_NAME}" <${SMTP_USER}>`,
+  await sendEmail({
     to: userEmail,
     subject: 'Update Emergency Contacts - OTP',
     html: messageHtml
   });
-
-  const timeoutPromise = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error('SMTP Connection Timeout (7s)')), 7000)
-  );
-
-  await Promise.race([sendPromise, timeoutPromise]);
 };
 
 const sendSMS = async (phoneNumber, message) => {
@@ -338,14 +327,8 @@ app.post('/api/register', async (req, res) => {
     await sendEmailOtp(email, otp);
     return res.json({ message: `OTP sent to ${email}` });
   } catch (err) {
-    const rawMessage = String(err?.message || '');
-    const friendlyMessage = rawMessage.includes('Username and Password not accepted')
-      ? 'Gmail rejected the SMTP credentials. Use a valid Google App Password with 2-step verification enabled.'
-      : rawMessage.includes('demo domains can only be used')
-        ? 'Mailtrap demo restrictions are no longer used. Configure a real SMTP account in backend .env.'
-        : rawMessage;
     return res.status(500).json({
-      message: friendlyMessage || 'Failed to send OTP via email provider'
+      message: err?.message || 'Failed to send OTP via email provider'
     });
   }
 });
@@ -387,7 +370,7 @@ app.post('/api/verify', async (req, res) => {
 
     // Hash password with bcryptjs
     const hashedPassword = await bcrypt.hash(cleanPassword, 10);
-    
+
     const user = new User({
       fullName: cleanFullName,
       email: normalizedEmail,
@@ -408,15 +391,15 @@ app.post('/api/verify', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   const { email, password } = req.body;
   const normalizedEmail = String(email || '').trim().toLowerCase();
-  
+
   try {
     const user = await User.findOne({ email: normalizedEmail });
     if (!user) return res.status(401).json({ message: 'Invalid credentials' });
-    
+
     // Compare plaintext password with hashed password using bcryptjs
     const isPasswordValid = await bcrypt.compare(password, user.password);
     if (!isPasswordValid) return res.status(401).json({ message: 'Invalid credentials' });
-    
+
     const { password: _, ...userData } = user.toObject();
     res.json(userData);
   } catch (err) {
@@ -450,7 +433,7 @@ app.delete('/api/user/:userId/contacts/:contactId', async (req, res) => {
   try {
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: 'User not found' });
-    
+
     user.emergencyContacts = user.emergencyContacts.filter(c => c._id.toString() !== contactId);
     await user.save();
     res.json(user.emergencyContacts);
@@ -481,10 +464,10 @@ app.post('/api/user/:userId/contacts/otp/send', async (req, res) => {
       await sendContactOTPEmail(user.email, otp);
       return res.json({ message: 'OTP sent to your primary account email' });
     } catch (emailErr) {
-      console.warn(`⚠️ [OTP Fallback Mode] SMTP error (${emailErr.message}). Code logged to server console: ${otp}`);
-      // In development/cloud fallback mode (e.g. Render SMTP port 465 timeout), return 200 so the frontend popup opens smoothly!
+      console.warn(`⚠️ [OTP Fallback Mode] Email error (${emailErr.message}). Code logged to server console: ${otp}`);
+      // In development/cloud fallback mode, return 200 so the frontend popup opens smoothly!
       return res.json({
-        message: `OTP generated. (SMTP connection timed out — Code: ${otp})`,
+        message: `OTP generated. (Email delivery failed — Code: ${otp})`,
         devOtp: otp
       });
     }
@@ -596,8 +579,7 @@ app.post('/api/journey/alert/level2', async (req, res) => {
 
     // Email-only alert mode configured for this project.
     if (user.emergencyEmail) {
-      await transporter?.sendMail({
-        from: `"${SMTP_FROM_NAME}" <${SMTP_USER}>`,
+      await sendEmail({
         to: user.emergencyEmail,
         subject: 'SAFETY ALERT: Missed Checkpoint',
         html: `<p>${message}</p><p><a href="${trackingUrl}">View Live Location</a></p>`
@@ -625,8 +607,7 @@ app.post('/api/journey/alert/level3', async (req, res) => {
 
     // Email-only alert mode configured for this project.
     if (user.emergencyEmail) {
-      await transporter?.sendMail({
-        from: `"${SMTP_FROM_NAME}" <${SMTP_USER}>`,
+      await sendEmail({
         to: user.emergencyEmail,
         subject: '🚨 SOS ALERT - User Unresponsive',
         html: `<pre style="white-space: pre-wrap;">${sosMessage}</pre>`
