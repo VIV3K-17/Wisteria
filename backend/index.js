@@ -104,24 +104,41 @@ const PendingContactOTPSchema = new mongoose.Schema({
 
 const ActiveJourneySchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-  journeyId: String,
+  journeyId: { type: String, index: true },
   source: { lat: Number, lng: Number },
   destination: { lat: Number, lng: Number },
+  transportMode: { type: String, default: 'car' },
   checkpoints: [{
     id: String,
     lat: Number,
     lng: Number,
     name: String,
     deadline: Date,
-    reached: Boolean
+    reached: Boolean,
+    reachedAt: Date
   }],
-  currentCheckpointIndex: Number,
+  currentCheckpointIndex: { type: Number, default: 0 },
   missedCheckpoints: { type: Number, default: 0 },
   alertTriggered: { type: Boolean, default: false },
   lastKnownPosition: { lat: Number, lng: Number },
   lastPositionUpdate: Date,
   startedAt: Date,
   active: { type: Boolean, default: true },
+  endedAt: Date,
+
+  // --- Phase 1: server-owned escalation state ---
+  alertState: {
+    type: String,
+    enum: ['ACTIVE', 'LEVEL_1', 'LEVEL_2', 'LEVEL_3', 'COMPLETED', 'ENDED'],
+    default: 'ACTIVE'
+  },
+  level1StartedAt: Date,
+  level2StartedAt: Date,
+  level3TriggeredAt: Date,
+  acknowledgedAt: Date,
+  lastEscalationCheckpointId: String,
+  trackingToken: String,
+
   createdAt: { type: Date, default: Date.now }
 });
 
@@ -173,7 +190,24 @@ const cleanupInvalidEmergencyContacts = async () => {
   }
 };
 
-// Brevo HTTPS API email sender (works on Render free plan — no SMTP ports needed)
+// --- Phase 1 helpers ---
+const L1_GRACE_MS = 60 * 1000;   // Level 1 -> Level 2
+const L2_GRACE_MS = 120 * 1000;  // Level 2 -> Level 3
+const ACK_EXTEND_MS = 5 * 60 * 1000; // "I'm Safe" extends current checkpoint by 5 min
+const GEO_FENCE_METERS = 50;
+
+const distanceMeters = (a, b) => {
+  if (!a || !b) return Infinity;
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+
 const sendEmail = async ({ to, subject, html }) => {
   if (!BREVO_API_KEY || !SMTP_USER) {
     throw new Error('Email is not configured. Set BREVO_API_KEY and SMTP_USER in backend .env.');
@@ -199,6 +233,47 @@ const sendEmail = async ({ to, subject, html }) => {
   }
   return 'brevo';
 };
+
+const sendSMS = async (phoneNumber, message) => {
+  if (!twilioClient || !TWILIO_PHONE_NUMBER) {
+    console.log(`[SMS] Would send to ${phoneNumber}: ${message}`);
+    return;
+  }
+
+  try {
+    await twilioClient.messages.create({
+      body: message,
+      from: TWILIO_PHONE_NUMBER,
+      to: phoneNumber
+    });
+    console.log(`SMS sent to ${phoneNumber}`);
+  } catch (err) {
+    console.error(`Failed to send SMS: ${err.message}`);
+  }
+};
+
+const notifyEmergencyContacts = async (user, subject, html, smsText) => {
+  // Email to emergencyEmail
+  if (user.emergencyEmail) {
+    try {
+      await sendEmail({ to: user.emergencyEmail, subject, html });
+    } catch (e) {
+      console.error(`[Alert] email to emergencyEmail failed: ${e.message}`);
+    }
+  }
+  // SMS to each emergency contact phone (Option B)
+  const contacts = Array.isArray(user.emergencyContacts) ? user.emergencyContacts : [];
+  for (const c of contacts) {
+    if (!c?.phone) continue;
+    try {
+      await sendSMS(c.phone, smsText);
+    } catch (e) {
+      console.error(`[Alert] SMS to ${c.phone} failed: ${e.message}`);
+    }
+  }
+};
+// Brevo HTTPS API email sender (works on Render free plan — no SMTP ports needed)
+
 
 const sendEmailOtp = async (userEmail, otp) => {
   const messageHtml = `
@@ -239,23 +314,7 @@ const sendContactOTPEmail = async (userEmail, otp) => {
   });
 };
 
-const sendSMS = async (phoneNumber, message) => {
-  if (!twilioClient || !TWILIO_PHONE_NUMBER) {
-    console.log(`[SMS] Would send to ${phoneNumber}: ${message}`);
-    return;
-  }
 
-  try {
-    await twilioClient.messages.create({
-      body: message,
-      from: TWILIO_PHONE_NUMBER,
-      to: phoneNumber
-    });
-    console.log(`SMS sent to ${phoneNumber}`);
-  } catch (err) {
-    console.error(`Failed to send SMS: ${err.message}`);
-  }
-};
 
 const loadGeoJsonFile = async (fileName) => {
   try {
@@ -522,12 +581,11 @@ app.post('/api/user/:userId/contacts/otp/verify', async (req, res) => {
 
 // Journey Tracking & Escalation Endpoints
 app.post('/api/journey/start', async (req, res) => {
-  const { userId, journeyId, source, destination, checkpoints } = req.body;
+  const { userId, journeyId, source, destination, checkpoints, transportMode } = req.body;
   try {
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    // Check if user has at least one emergency contact
     if (!user.emergencyContacts || user.emergencyContacts.length === 0) {
       return res.status(400).json({ message: 'At least one emergency contact is required to start a journey' });
     }
@@ -537,10 +595,12 @@ app.post('/api/journey/start', async (req, res) => {
       journeyId,
       source,
       destination,
+      transportMode: transportMode || 'car',
       checkpoints,
       currentCheckpointIndex: 0,
       startedAt: new Date(),
-      active: true
+      active: true,
+      alertState: 'ACTIVE'
     });
     await journey.save();
     res.json(journey);
@@ -552,13 +612,36 @@ app.post('/api/journey/start', async (req, res) => {
 app.post('/api/journey/update-position', async (req, res) => {
   const { userId, journeyId, position } = req.body;
   try {
-    const journey = await ActiveJourney.findOne({ userId, journeyId });
+    const journey = await ActiveJourney.findOne({ userId, journeyId, active: true });
     if (!journey) return res.status(404).json({ message: 'Journey not found' });
 
     journey.lastKnownPosition = position;
     journey.lastPositionUpdate = new Date();
+
+    // Server-side geofence: advance checkpoint if within 50m
+    const cp = journey.checkpoints[journey.currentCheckpointIndex];
+    if (cp && !cp.reached && position) {
+      const dist = distanceMeters(position, { lat: cp.lat, lng: cp.lng });
+      if (dist < GEO_FENCE_METERS) {
+        cp.reached = true;
+        cp.reachedAt = new Date();
+        const nextIdx = journey.checkpoints.findIndex(c => !c.reached);
+        journey.currentCheckpointIndex = nextIdx === -1 ? journey.checkpoints.length : nextIdx;
+        // If all reached -> complete
+        if (nextIdx === -1) {
+          journey.active = false;
+          journey.alertState = 'COMPLETED';
+          journey.endedAt = new Date();
+        }
+      }
+    }
+
     await journey.save();
-    res.json({ message: 'Position updated' });
+    res.json({
+      message: 'Position updated',
+      currentCheckpointIndex: journey.currentCheckpointIndex,
+      alertState: journey.alertState
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -622,6 +705,163 @@ app.post('/api/journey/alert/level3', async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
+
+app.post('/api/journey/acknowledge', async (req, res) => {
+  const { userId, journeyId, checkpointId } = req.body;
+  try {
+    const journey = await ActiveJourney.findOne({ userId, journeyId, active: true });
+    if (!journey) return res.status(404).json({ message: 'Journey not found' });
+
+    journey.acknowledgedAt = new Date();
+    // Extend the current checkpoint deadline by 5 minutes
+    const cp = journey.checkpoints[journey.currentCheckpointIndex];
+    if (cp) {
+      cp.deadline = new Date(Date.now() + ACK_EXTEND_MS);
+    }
+    // De-escalate back to ACTIVE
+    journey.alertState = 'ACTIVE';
+    journey.level1StartedAt = undefined;
+    journey.level2StartedAt = undefined;
+    journey.level3TriggeredAt = undefined;
+    journey.lastEscalationCheckpointId = undefined;
+    await journey.save();
+
+    res.json({
+      message: 'Safety confirmed',
+      alertState: journey.alertState,
+      currentCheckpointIndex: journey.currentCheckpointIndex
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+app.post('/api/journey/end', async (req, res) => {
+  const { userId, journeyId } = req.body;
+  try {
+    const journey = await ActiveJourney.findOne({ userId, journeyId, active: true });
+    if (!journey) return res.status(404).json({ message: 'Journey not found' });
+
+    journey.active = false;
+    journey.alertState = 'ENDED';
+    journey.endedAt = new Date();
+    await journey.save();
+    res.json({ message: 'Journey ended', alertState: 'ENDED' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+app.get('/api/journey/:journeyId/state', async (req, res) => {
+  const { journeyId } = req.params;
+  const { userId } = req.query;
+  try {
+    const journey = await ActiveJourney.findOne({ journeyId, ...(userId ? { userId } : {}) });
+    if (!journey) return res.status(404).json({ message: 'Journey not found' });
+
+    res.json({
+      alertState: journey.alertState,
+      active: journey.active,
+      currentCheckpointIndex: journey.currentCheckpointIndex,
+      checkpoints: journey.checkpoints,
+      level1StartedAt: journey.level1StartedAt,
+      level2StartedAt: journey.level2StartedAt,
+      level3TriggeredAt: journey.level3TriggeredAt,
+      acknowledgedAt: journey.acknowledgedAt,
+      lastKnownPosition: journey.lastKnownPosition
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// --- Phase 1: server-side escalation scheduler ---
+const runEscalationTick = async () => {
+  const now = new Date();
+  let journeys;
+  try {
+    journeys = await ActiveJourney.find({ active: true });
+  } catch (e) {
+    console.error(`[Scheduler] DB query failed: ${e.message}`);
+    return;
+  }
+
+  for (const journey of journeys) {
+    try {
+      const cp = journey.checkpoints[journey.currentCheckpointIndex];
+
+      // --- ACTIVE -> LEVEL_1 (checkpoint overdue) ---
+      if (journey.alertState === 'ACTIVE') {
+        if (cp && !cp.reached && cp.deadline && cp.deadline < now) {
+          if (journey.lastEscalationCheckpointId !== cp.id) {
+            journey.alertState = 'LEVEL_1';
+            journey.level1StartedAt = now;
+            journey.lastEscalationCheckpointId = cp.id;
+            await journey.save();
+            console.log(`[Scheduler] ${journey.journeyId} -> LEVEL_1 (missed ${cp.name})`);
+          }
+        }
+      }
+
+      // --- LEVEL_1 -> LEVEL_2 (after 60s grace) ---
+      else if (journey.alertState === 'LEVEL_1') {
+        if (journey.level1StartedAt && now - journey.level1StartedAt > L1_GRACE_MS) {
+          journey.alertState = 'LEVEL_2';
+          journey.level2StartedAt = now;
+          journey.missedCheckpoints = (journey.missedCheckpoints || 0) + 1;
+
+          // Token + live tracking URL
+          const token = crypto.randomBytes(16).toString('hex');
+          journey.trackingToken = token;
+          await journey.save();
+
+          const user = await User.findById(journey.userId);
+          if (user) {
+            const trackingUrl = `${FRONTEND_URL}/track?token=${token}`;
+            const missedName = cp?.name || 'checkpoint';
+            await notifyEmergencyContacts(
+              user,
+              'SAFETY ALERT: Missed Checkpoint',
+              `<p>ALERT: ${user.fullName} missed checkpoint "${missedName}". Live location: <a href="${trackingUrl}">${trackingUrl}</a></p>`,
+              `SAFETY ALERT: ${user.fullName} missed checkpoint "${missedName}". Live location: ${trackingUrl}`
+            );
+            console.log(`[Scheduler] ${journey.journeyId} -> LEVEL_2 (notified)`);
+          }
+        }
+      }
+
+      // --- LEVEL_2 -> LEVEL_3 (SOS after 120s) ---
+      else if (journey.alertState === 'LEVEL_2') {
+        if (journey.level2StartedAt && now - journey.level2StartedAt > L2_GRACE_MS) {
+          journey.alertState = 'LEVEL_3';
+          journey.level3TriggeredAt = now;
+          journey.alertTriggered = true;
+          await journey.save();
+
+          const user = await User.findById(journey.userId);
+          if (user) {
+            const loc = journey.lastKnownPosition;
+            const sosText = `SOS ALERT: ${user.fullName} is unresponsive and off-track! Last known: ${loc?.lat ?? 'unknown'}, ${loc?.lng ?? 'unknown'}. Missed checkpoints: ${journey.missedCheckpoints || 0}.`;
+            await notifyEmergencyContacts(
+              user,
+              '🚨 SOS ALERT - User Unresponsive',
+              `<pre style="white-space: pre-wrap;">${sosText}</pre>`,
+              sosText
+            );
+            console.log(`[Scheduler] ${journey.journeyId} -> LEVEL_3 (SOS)`);
+          }
+        }
+      }
+    } catch (e) {
+      console.error(`[Scheduler] journey ${journey.journeyId} error: ${e.message}`);
+    }
+  }
+};
+
+// Run every 10s (recommended)
+setInterval(() => {
+  runEscalationTick().catch((e) => console.error(`[Scheduler] tick error: ${e.message}`));
+}, 10 * 1000);
 
 // Serve static frontend build files if available
 const frontendDistPath = path.join(__dirname, '../frontend/dist');
